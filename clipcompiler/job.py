@@ -25,7 +25,8 @@ AUTH_HINTS = ('api key not valid', 'api_key_invalid', 'permission denied', 'perm
 
 
 def blocked(exc):
-    return getattr(exc, 'code', None) in (400, 401, 403) and any(h in str(exc).lower() for h in AUTH_HINTS)
+    return (getattr(exc, 'code', None) in (400, 401, 403) and any(h in str(exc).lower() for h in AUTH_HINTS)
+            or gemini.billing_problem(exc))
 MODES = ('funny', 'skill', 'both')
 
 

@@ -13,6 +13,10 @@ from tests.fake_gemini import FakeGemini
 from tests.helpers import clip
 
 
+class GoogleError(Exception):
+    def __init__(self, code, text): super().__init__(text); self.code = code
+
+
 class BatchTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -34,6 +38,37 @@ class BatchTests(unittest.TestCase):
 
     def submit(self, **options):
         return batch.submit(self.clips, self.job_dir, self.cache, self.gc, model='m', workers=2, **options)
+
+    def test_refused_job_keeps_uploads_and_resume_replaces_the_request_file(self):
+        create = self.gc.batches.create
+        def refuse(**kw): raise GoogleError(400, "400 FAILED_PRECONDITION. {'message': 'Precondition check failed.'}")
+        self.gc.batches.create = refuse
+        with self.assertRaises(GoogleError) as caught:
+            self.submit()
+        self.assertTrue(gemini.billing_problem(caught.exception))
+        state = batch.load(self.job_dir); old = state['requests_file']
+        self.assertEqual(len(state['clips']), 4)   # Uploads kept for the resume.
+        self.gc.batches.create = create
+        state = self.submit()
+        self.assertTrue(state['job']); self.assertNotEqual(state['requests_file'], old)
+        self.assertNotIn(old, self.gc.files.store)   # The refused attempt's request file is gone.
+
+    def test_billing_refused_uploads_stop_without_retrying(self):
+        calls = []
+        def refuse(file, config=None):
+            calls.append(file)
+            raise GoogleError(403, '403 PERMISSION_DENIED. Your billing account has an outstanding balance.')
+        self.gc.files.upload = refuse
+        with self.assertRaises(GoogleError):
+            self.submit()
+        self.assertLessEqual(len(calls), 2)   # One per worker at most, no retries, no per-clip failures.
+        self.assertEqual(batch.load(self.job_dir)['failed'], [])
+
+    def test_billing_problem_only_matches_billing_refusals(self):
+        self.assertTrue(job.blocked(GoogleError(403, 'Your billing account has an outstanding balance.')))
+        self.assertFalse(gemini.billing_problem(GoogleError(503, 'The service is currently unavailable.')))
+        self.assertFalse(gemini.billing_problem(GoogleError(400, 'Request contains an invalid argument.')))
+        self.assertFalse(gemini.billing_problem(ConnectionError('precondition check failed')))   # No code.
 
     def test_submit_uploads_uncached_clips_and_writes_valid_requests(self):
         self.cache.mkdir()

@@ -23,7 +23,7 @@ from pathlib import Path
 import threading
 
 from . import skill
-from .gemini import BATCH_DISCOUNT, PROMPT, PROMPT_VERSION, SAFETY, SCHEMA, TYPICAL_TOKENS, cost, proxy
+from .gemini import BATCH_DISCOUNT, PROMPT, PROMPT_VERSION, SAFETY, SCHEMA, TYPICAL_TOKENS, billing_problem, cost, proxy
 from .media import Cancelled, probe, window
 from .store import atomic_json, file_hash
 
@@ -159,10 +159,11 @@ def _submit(state, todo, make, job_dir, gc, *, workers, max_usd, emit, cancel, p
     total = len(todo) + len(state['clips'])
     emit({'type': 'batch_upload', 'done': len(state['clips']), 'total': total, 'capped': capped, 'stage': state.get('stage', 1)})
     lock = threading.Lock(); scratch = job_dir/'.proxies'; scratch.mkdir(parents=True, exist_ok=True)
+    refused = []   # A billing refusal fails every upload the same way: stop, keep what was uploaded for a resume.
 
     def prepare(item):
         key, path, entry = item
-        if cancel.is_set(): return
+        if cancel.is_set() or refused: return
         try:
             small = make(item, scratch, cancel)
             try:
@@ -171,7 +172,7 @@ def _submit(state, todo, make, job_dir, gc, *, workers, max_usd, emit, cancel, p
                     try:
                         uploaded = gc.files.upload(file=str(small), config={'mime_type': 'video/mp4'}); break
                     except Exception as exc:
-                        if attempt == 3: raise
+                        if attempt == 3 or billing_problem(exc): raise
                         log.warning('%s: upload error (%s); retrying', path.name, exc); cancel.wait(10*(attempt+1))
             finally:
                 small.unlink(missing_ok=True)
@@ -183,6 +184,8 @@ def _submit(state, todo, make, job_dir, gc, *, workers, max_usd, emit, cancel, p
         except Cancelled:
             pass
         except Exception as exc:
+            if billing_problem(exc):
+                refused.append(exc); return
             log.warning('%s: upload FAILED %s', path.name, exc)
             with lock: state['failed'].append({'clip': path.name, 'error': str(exc)[:300]})
 
@@ -192,6 +195,7 @@ def _submit(state, todo, make, job_dir, gc, *, workers, max_usd, emit, cancel, p
     if cancel.is_set():
         delete_uploads(state, gc); state['status'] = 'cancelled'; save(job_dir, state)
         raise Cancelled()
+    if refused: raise refused[0]
     if not state['clips']:
         state.update(job=None, status='nothing'); save(job_dir, state); return state
     # Uploads expire after 48 h: wait for each to finish server-side processing; drop any that broke.
@@ -217,6 +221,9 @@ def _submit(state, todo, make, job_dir, gc, *, workers, max_usd, emit, cancel, p
     with lines.open('w', encoding='utf-8') as out:
         for key, c in state['clips'].items():
             for line in ask_lines(key, c, profiles): out.write(json.dumps(line)+'\n')
+    if state.get('requests_file'):   # A resume after a refused job: don't leave the old request file at Google.
+        try: gc.files.delete(name=state['requests_file'])
+        except Exception: pass
     src = gc.files.upload(file=str(lines), config={'mime_type': 'jsonl', 'display_name': f'clip-batch-{job_dir.name}'})
     state['requests_file'] = src.name; save(job_dir, state)
     job = gc.batches.create(model=state['model'], src=src.name, config={'display_name': f'clip-batch-{job_dir.name}'})

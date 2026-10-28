@@ -65,6 +65,20 @@ class SpendLimit(DailyLimit):
     """The Google project's spend cap is reached or its prepaid credits are gone: stop the same way."""
 
 
+# Google's billing refusals: a suspended account ("outstanding balance", e.g. a declined card on file even
+# with prepaid credit left) or a project dropped to the free tier, where creating a batch job fails with a
+# bare FAILED_PRECONDITION. Every clip would fail the same way.
+BILLING_HINTS = ('outstanding balance', 'billing account', 'failed_precondition', 'precondition check failed')
+BILLING_MESSAGE = ('Google refused this because of your billing, not your clips. Your project is on the free tier '
+                   'or its billing account is suspended (a declined card on file can do this even with credits '
+                   'left). Check aistudio.google.com/billing and the payment method in Google Cloud Billing, '
+                   'then resume. Uploads already made are kept.')
+
+
+def billing_problem(exc):
+    return getattr(exc, 'code', None) in (400, 403) and any(h in str(exc).lower() for h in BILLING_HINTS)
+
+
 def client(api_key):
     from google import genai
     return genai.Client(api_key=api_key)

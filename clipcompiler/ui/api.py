@@ -204,7 +204,8 @@ class Api:
                 self._emit({'type': f'{kind}_cancelled'})
             except Exception as exc:
                 log.exception('%s failed', kind)
-                self._emit({'type': 'error', 'job': kind, 'message': config.redact(str(exc))[:500]})
+                message = gemini.BILLING_MESSAGE if gemini.billing_problem(exc) else config.redact(str(exc))[:500]
+                self._emit({'type': 'error', 'job': kind, 'message': message})
             finally:
                 low_priority(False); self._hasher.save()
                 with self._lock: self._job = None
