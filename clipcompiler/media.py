@@ -333,7 +333,8 @@ def window(path, start, end, panel, directory, ffmpeg='ffmpeg', fps=12, cancel=N
     """A short composite clip of [start, end] from the original recording, for the skill close-up.
     Times inside it start at 0; the caller adds `start` back."""
     from .store import identity
-    target = Path(directory)/(identity([str(path), start, end, panel, fps])[:16]+'.mp4')
+    # Unique per call: two plays clamped to the same window can be cut at the same time by parallel workers.
+    target = Path(directory)/(identity([str(path), start, end, panel, fps])[:16]+'-'+os.urandom(4).hex()+'.mp4')
     _, plan = audio_plan(path, ffmpeg)
     graph, sound = window_filter(panel, fps), ['-map', f'0:{plan[0]}'] if len(plan) == 1 else []
     if len(plan) > 1: graph, sound = graph+';'+mix_filter(plan), ['-map', '[aout]']

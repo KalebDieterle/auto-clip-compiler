@@ -85,7 +85,7 @@ def frame_cuts(items,fps):
         if current.get('lead'):
             # The setup plays first: check it, and everything after it, against all the previous moment showed.
             current['lead']=reconcile((previous.get('lead') or [])+[previous],current['lead']+[current],fps)[:-1]
-        elif previous['source']==current['source'] and previous['end']>current['start']:
+        elif previous['source']==current['source'] and previous['start']<=current['start']<previous['end']:
             current['start']=previous['end']
         elif joined(previous,current):
             # A different recording continues the event: start on its first frame at or after

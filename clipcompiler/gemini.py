@@ -161,9 +161,15 @@ def ask_one(gc, model, path, uploaded, stop, ask, errors):
                 raise DailyLimit(text) from exc
             if exc.code == 402 or 'spending cap' in text.lower() or 'credits are depleted' in text.lower():
                 raise SpendLimit(text) from exc   # Retrying cannot help until the owner adds money.
-            if exc.code not in (429, 500, 503) or attempt == 6: raise
+            if exc.code not in (429, 500, 503, 504) or attempt == 6: raise
             wait = min(240, 15 * 2**attempt)
             log.warning('%s: Gemini %s; retrying in %ss', path.name, exc.code, wait)
+            if stop.wait(wait): raise Cancelled()
+        except Exception as exc:   # A dropped connection or timeout: the upload is still good, ask again.
+            from .settings import is_network_error
+            if not is_network_error(exc) or attempt >= 3: raise
+            wait = 10 * 2**attempt
+            log.warning('%s: network error (%s); retrying in %ss', path.name, type(exc).__name__, wait)
             if stop.wait(wait): raise Cancelled()
     result = json.loads(response.text)
     usage = response.usage_metadata

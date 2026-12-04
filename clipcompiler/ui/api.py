@@ -83,6 +83,7 @@ class Api:
         self._lock = threading.RLock(); self._events = []; self._seq = 0
         self._job = None; self._cancel = None; self._user_cancel = None; self._scan = None
         self._run_dir = None; self._run = None
+        self._job_dir = None; self._thread = None   # The running job's compilation folder and worker thread.
         self._hasher = HashIndex(paths.hash_index_path())
         self._ffmpeg = find_ffmpeg()
         self._media_gate = threading.Semaphore(3)    # Thumbnails.
@@ -188,13 +189,14 @@ class Api:
 
     # --- background jobs ---------------------------------------------------------------------------
 
-    def _start(self, kind, target):
+    def _start(self, kind, target, run_dir=None):
         with self._lock:
             if self._job: raise RuntimeError(f'Already {self._job}; cancel it first.')
             if not self._ffmpeg: raise RuntimeError('FFmpeg is missing. Reinstall the app.')
             # _cancel is the job's stop (judging also sets it itself, e.g. at its target); _user_cancel only
             # ever means the user pressed Stop, so a later phase of the same job can still tell.
             self._job = kind; self._cancel = threading.Event(); self._user_cancel = threading.Event()
+            self._job_dir = Path(run_dir) if run_dir else None
 
         def body():
             low_priority(True)
@@ -208,10 +210,17 @@ class Api:
                 self._emit({'type': 'error', 'job': kind, 'message': message})
             finally:
                 low_priority(False); self._hasher.save()
-                with self._lock: self._job = None
+                with self._lock: self._job = None; self._job_dir = None
                 self._emit({'type': 'idle'})
-        threading.Thread(target=body, daemon=True, name=kind).start()
+        self._thread = threading.Thread(target=body, daemon=True, name=kind)
+        self._thread.start()
         return {'ok': True, 'job': kind}
+
+    def wait(self, timeout):
+        """Let a cancelled job finish its cleanup (kill ffmpeg, delete temp segments and uploads) before
+        the app exits; daemon threads are otherwise cut off mid-way."""
+        t = self._thread
+        if t and t.is_alive(): t.join(timeout)
 
     @safe
     def cancel(self):
@@ -232,7 +241,7 @@ class Api:
             clips = discover(source, lo, hi)
             self._emit({'type': 'scan', 'done': 0, 'total': len(clips)})
             rows = job.scan(clips, config.cache_dir(self._settings), self._hasher, emit=self._emit, cancel=cancel,
-                            profiles=config.profiles(self._settings))
+                            profiles=config.profiles(self._settings), ffprobe=self._ffmpeg[1])
             pending = self._pending_batch_digests()
             for r in rows: r['pending'] = r['digest'] in pending
             self._scan = {'source': str(source), 'since': since, 'until': until, 'rows': rows, 'selected': None}
@@ -349,7 +358,7 @@ class Api:
                                   shown=self._shown_before(run), **self._skill_options(run)).run()
             scratch.rmdir() if scratch.exists() and not any(scratch.iterdir()) else None
             self._finish_judging(run, run_dir, result, target)
-        return self._start('judge', work)
+        return self._start('judge', work, run_dir)
 
     @staticmethod
     def _skill_options(run):
@@ -435,11 +444,11 @@ class Api:
                                          max_usd=s.budget_usd or None, emit=self._emit, cancel=cancel, kinds=kinds)
             except Cancelled:
                 with self._lock: run['status'] = 'cancelled'
-                self._save_run(); raise
+                self._save_run(run_dir, run); raise
             if not state.get('job'):  # Everything was already judged: straight on.
                 return self._collect_work(run, run_dir)(cancel)
             self._waiting(run, run_dir, state)
-        return self._start('batch', work)
+        return self._start('batch', work, run_dir)
 
     def _submit_details(self, run, run_dir, gc, cancel):
         s = self._settings; spent = run.get('usd_paid', 0.)
@@ -451,14 +460,15 @@ class Api:
 
     def _waiting(self, run, run_dir, state):
         with self._lock: run.update(status='batch_waiting', batch=self._batch_summary(state))
-        self._save_run()
+        self._save_run(run_dir, run)
         self._emit({'type': 'batch_waiting', 'folder': str(run_dir), 'batch': run['batch'], 'stage': run.get('stage', 1)})
 
     def _pending_batch_digests(self):
         """Content hashes of clips uploaded in batches that have not been collected yet (either stage)."""
         found = set()
-        if not self._settings.output or not Path(self._settings.output).is_dir(): return found
-        for f in Path(self._settings.output).glob('Compilation */batch*/batch.json'):
+        # Every known compilation, not just the current output folder: a batch started before the output
+        # folder changed is still at Google, and its clips must not be paid for again.
+        for f in (f for folder in self._run_folders() for f in folder.glob('batch*/batch.json')):
             try:
                 state = json.loads(f.read_text(encoding='utf-8'))
             except (OSError, ValueError):
@@ -497,7 +507,7 @@ class Api:
         collecting = False
         if done and not self._job:
             with self._lock: self._run_dir, self._run = run_dir, run
-            self._start('collect', self._collect_work(run, run_dir, job_)); collecting = True
+            self._start('collect', self._collect_work(run, run_dir, job_), run_dir); collecting = True
         return {'status': job_.state.name, 'done': done, 'collecting': collecting, 'batch': run['batch'],
                 'folder': str(run_dir)}
 
@@ -515,12 +525,12 @@ class Api:
             if run.get('content_mode', 'funny') != 'funny' and run.get('stage', 1) == 1 and not failed:
                 # Skill stage 2: close-ups of the plays triage found, as a second batch (PC on to upload).
                 with self._lock: run.update(stage=2, status='batch_uploading')
-                self._save_run()
+                self._save_run(run_dir, run)
                 try:
                     details = self._submit_details(run, run_dir, self._client(), cancel)
                 except Cancelled:
                     with self._lock: run['status'] = 'cancelled'
-                    self._save_run(); raise
+                    self._save_run(run_dir, run); raise
                 if details.get('job'):
                     return self._waiting(run, run_dir, details)
                 state = None   # Nothing needed a close-up: straight to review.
@@ -540,7 +550,9 @@ class Api:
     @safe
     def cancel_batch(self, folder=None):
         """Cancel a batch at Google and delete its uploads. Nothing finished is charged."""
-        if self._job == 'batch': self.cancel(); return {'ok': True}  # Still uploading: the job cleans up.
+        mine = self._job_dir and (not folder or Path(folder).resolve() == self._job_dir.resolve())
+        if self._job in ('batch', 'collect') and mine:
+            self.cancel(); return {'ok': True}   # This run's job is still working (uploading): it cleans up.
         run_dir, run = self._target_run(folder)
         bdir = self._batch_dir(run_dir, run)
         state = batch.load(bdir)
@@ -570,9 +582,11 @@ class Api:
 
     # --- review ------------------------------------------------------------------------------------
 
-    def _save_run(self):
+    def _save_run(self, run_dir=None, run=None):
+        """Save the open compilation, or a background job's own one (the user may have opened another)."""
         with self._lock:
-            if self._run_dir: atomic_json(self._run_dir/'run.json', self._run)
+            run_dir, run = (run_dir, run) if run_dir else (self._run_dir, self._run)
+            if run_dir: atomic_json(Path(run_dir)/'run.json', run)
 
     def _plays(self):
         """What the render will play for each kept moment now: its setup resolved against its neighbours."""
@@ -849,7 +863,7 @@ class Api:
             # can leave it out. Saved as each video is made, so one that stops part-way keeps its finished
             # parts; an earlier render's videos stay on disk, so their footage stays counted.
             with self._lock: run['shown'] = run.get('shown', []) + [s for m in moments for s in footage(m)]
-            self._save_run()
+            self._save_run(run_dir, run)
 
         def work(cancel):
             if run['mode'] == 'parts':   # Only parts encoded now count; existing part files were counted then.
@@ -859,5 +873,5 @@ class Api:
                 files = [str(job.render_reel(kept, run_dir, settings, emit=self._emit, cancel=cancel))]
                 played(context.resolve(kept))
             with self._lock: run.update(status='rendered', files=files)
-            self._save_run()
-        return self._start('render', work)
+            self._save_run(run_dir, run)
+        return self._start('render', work, run_dir)

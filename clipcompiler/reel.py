@@ -63,7 +63,9 @@ def dedupe(moments):
                 keep = False; break
             if home is m:
                 # Only m's recording holds the whole event: play it from there, keep the better score.
-                score = a['score']; a.clear(); a.update(m, score=score)
+                # Lens scores too: Both mode rebuilds `score` from them.
+                best = {k: a[k] for k in ('score', 'funny_score', 'skill_score') if k in a}
+                a.clear(); a.update(m, **best)
                 a['start'], a['end'] = max(0., union[0]-m['clip_wall']), union[1]-m['clip_wall']
                 keep = False; break
             if overlap >= .5*(span[1]-span[0]):

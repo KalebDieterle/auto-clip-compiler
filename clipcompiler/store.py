@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import threading
+import time
 import uuid
 from pathlib import Path
 
@@ -28,8 +29,16 @@ def file_hash(path):
 def atomic_json(path, value):
     path = Path(path)
     temp = path.with_name(path.name + '.' + uuid.uuid4().hex + '.tmp')
-    temp.write_text(json.dumps(value, indent=2, allow_nan=False), encoding='utf-8')
-    os.replace(temp, path)
+    try:
+        temp.write_text(json.dumps(value, indent=2, allow_nan=False), encoding='utf-8')
+        for attempt in range(6):
+            try:
+                os.replace(temp, path); return
+            except PermissionError:   # Antivirus or the search indexer holding the file for a moment.
+                if attempt == 5: raise
+                time.sleep(.05 * (attempt+1))
+    finally:
+        temp.unlink(missing_ok=True)   # Gone after a successful replace; a failed write leaves no .tmp behind.
 
 
 class HashIndex:

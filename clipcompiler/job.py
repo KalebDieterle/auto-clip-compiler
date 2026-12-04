@@ -30,32 +30,49 @@ def blocked(exc):
 MODES = ('funny', 'skill', 'both')
 
 
-def scan(clips, cache, hasher=file_hash, emit=None, cancel=None, workers=4, profiles=None):
+def scan(clips, cache, hasher=file_hash, emit=None, cancel=None, workers=4, profiles=None, ffprobe=None):
     """Hash every clip (instant when indexed) and mark which already have a cached judgment.
-    cached = funny judgment saved. With profiles, also skill_triaged and skill_pending (close-ups still owed)."""
+    cached = funny judgment saved. With profiles, also skill_triaged and skill_pending (close-ups still owed).
+    A second copy of the same video (same content, another name) is left out: it would be paid for and
+    shown twice."""
     emit = emit or (lambda e: None); cache = Path(cache); total = len(clips); done = [0]; lock = threading.Lock()
 
     def one(clip):
         when, hint, path = clip
         if cancel and cancel.is_set(): return None
         try:
+            size = path.stat().st_size
             digest = hasher(path); cached = (cache/f'{digest}.json').exists()
             record = skill.load_record(cache, digest) if profiles else None
         except Exception as exc:
-            digest, cached, record = None, False, None; log.warning('%s: cannot read (%s)', path.name, exc)
+            digest, cached, record, size = None, False, None, 0; log.warning('%s: cannot read (%s)', path.name, exc)
         with lock:
             done[0] += 1
             if done[0] % 25 == 0 or done[0] == total: emit({'type': 'scan', 'done': done[0], 'total': total})
-        row = dict(when=when, hint=hint, path=path, digest=digest, cached=cached, size=path.stat().st_size)
+        row = dict(when=when, hint=hint, path=path, digest=digest, cached=cached, size=size)
         if profiles:
             row['skill_triaged'] = record is not None
-            row['skill_pending'] = len(skill.pending_plays(record, profiles.for_record(record))) if record else 0
+            row['skill_pending'] = owed(record, profiles.for_record(record), path) if record else 0
         return row
+
+    def owed(record, profile, path):
+        # Close-ups are saved under the play clamped to the clip's length, so count against that length.
+        if not skill.pending_plays(record, profile): return 0
+        try:
+            duration = probe(path, ffprobe)['duration'] if ffprobe else None
+        except Exception:
+            duration = None
+        return len(skill.pending_plays(record, profile, duration))
 
     with ThreadPoolExecutor(workers) as pool:
         rows = [r for r in pool.map(one, clips) if r]
     if cancel and cancel.is_set(): raise Cancelled()
-    return rows
+    seen, unique = set(), []
+    for r in rows:
+        if r['digest'] and r['digest'] in seen:
+            log.info('%s: same video as another clip, left out', r['path'].name); continue
+        seen.add(r['digest']); unique.append(r)
+    return unique
 
 
 class JudgeJob:
@@ -81,7 +98,7 @@ class JudgeJob:
         self.funny, self.skilled = content_mode in ('funny', 'both'), content_mode in ('skill', 'both')
         self.shown = Footage(shown or [])
         self.stop = cancel or threading.Event(); self.reason = None
-        self.lock = threading.Lock(); self.local = threading.local()
+        self.lock = threading.Lock(); self.local = threading.local(); self.claimed = set()
         self.report, self.moments, self.recordings, self.done = [], [], [], 0
         self.usage = {'clips': 0, 'cached': 0, 'failed': 0, 'input_tokens': 0, 'output_tokens': 0,
                       'thinking_tokens': 0, 'usd': 0., 'details': 0, 'shown_before': 0}
@@ -131,6 +148,9 @@ class JudgeJob:
         fresh = []   # _meta of every judgment paid for on this clip
         try:
             digest = self.hasher(path); target = self.cache/f'{digest}.json'
+            with self.lock:   # Two copies of one video judged at once would pay twice and show it twice.
+                copy = digest in self.claimed; self.claimed.add(digest)
+            if copy: return self.finish(path, 'unjudged', error='same video as another clip (left out)')
             funny = json.loads(target.read_text(encoding='utf-8')) if self.funny and target.exists() else None
             record = skill.load_record(self.cache, digest) if self.skilled else None
             asks = (['funny'] if self.funny and funny is None else []) + (['triage'] if self.skilled and record is None else [])

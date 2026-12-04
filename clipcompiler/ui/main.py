@@ -59,6 +59,7 @@ def main():
     if os.environ.get('ACC_SELFTEST') == '1':
         window.events.loaded += lambda: threading.Thread(target=selftest, args=(window,), daemon=True).start()
     webview.start(gui='edgechromium', debug=os.environ.get('ACC_DEBUG') == '1', private_mode=True)
+    api.wait(10)   # The window is gone; give the cancelled job time to kill ffmpeg and clean up.
     server.stop()
 
 

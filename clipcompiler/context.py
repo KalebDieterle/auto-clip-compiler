@@ -209,12 +209,12 @@ def _clear(a, b, played, clip_wall):
 
 def resolve(kept):
     """The setup each kept moment plays first, as decided now (after Review). In recording order, each
-    moment's `lead` slices are trimmed so nothing plays twice: never into the moment itself or into the moment
-    the reel plays just before it. A setup too short to follow once trimmed is dropped; the setups nearest the
+    moment's `lead` slices are trimmed so nothing plays twice: never into the moment itself or into anything
+    the reel already played before it (every earlier moment and setup, not only the one just before). A setup too short to follow once trimmed is dropped; the setups nearest the
     moment are kept while they fit MAX_ADDED (one that cannot fit is skipped, the others still count); setups
     within JOIN of each other in one recording play straight through, and one that ends within JOIN of the
     moment in its recording moves the moment's start instead, so that cut has no seam. Returns new dicts."""
-    out, previous = [], []   # previous: wall spans of the moment the reel shows just before this one.
+    out, previous = [], []   # previous: wall spans of everything the reel shows before this moment.
     for m in sorted(kept, key=lambda m: (m['recorded_at'], m['start'])):
         m = dict(m); pieces = []
         core = _wall(m)
@@ -246,5 +246,5 @@ def resolve(kept):
             m['start'] = joined.pop()['start']
         m['lead'] = joined
         out.append(m)
-        previous = [w for w in [_wall(s) for s in joined] + [_wall(m)] if w]
+        previous += [w for w in [_wall(s) for s in joined] + [_wall(m)] if w]
     return out

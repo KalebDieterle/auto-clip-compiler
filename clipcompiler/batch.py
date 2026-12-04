@@ -97,6 +97,7 @@ def submit(clips, job_dir, cache, gc, *, model, hasher=file_hash, ffmpeg='ffmpeg
     state = load(job_dir) or new_state(model)
     if state.get('job'):
         raise RuntimeError(f"Batch already submitted ({state['job']}).")
+    forget_expired(state)
     todo, seen = [], set(state['clips'])
     for _, _, path in clips:
         digest = hasher(path)
@@ -113,9 +114,11 @@ def submit(clips, job_dir, cache, gc, *, model, hasher=file_hash, ffmpeg='ffmpeg
 
 def detail_todo(clips, cache, profiles, hasher=file_hash, ffprobe='ffprobe'):
     """(key, path, entry) for every triaged play still owed a close-up."""
-    todo = []
+    todo, seen = [], set()
     for _, _, path in clips:
-        digest = hasher(path); record = skill.load_record(cache, digest)
+        digest = hasher(path)
+        if digest in seen: continue   # Two copies of one clip: one close-up per play, not two.
+        seen.add(digest); record = skill.load_record(cache, digest)
         if not record: continue
         profile = profiles.for_record(record)
         if not skill.pending_plays(record, profile): continue
@@ -133,6 +136,7 @@ def submit_details(clips, job_dir, cache, gc, *, model, profiles, hasher=file_ha
     state = load(job_dir) or new_state(model, stage=2)
     if state.get('job'):
         raise RuntimeError(f"Batch already submitted ({state['job']}).")
+    forget_expired(state)
     todo = [t for t in detail_todo(clips, cache, profiles, hasher, ffprobe) if t[0] not in state['clips']]
 
     def make(item, scratch, cancel):
@@ -150,7 +154,7 @@ def _submit(state, todo, make, job_dir, gc, *, workers, max_usd, emit, cancel, p
     """Shared by both stages: resumable uploads, budget cap, wait for processing, request file, job."""
     emit = emit or (lambda e: None); cancel = cancel or threading.Event(); job_dir = Path(job_dir)
     capped = 0
-    if max_usd:
+    if max_usd is not None:   # 0 means nothing left to spend, not "no cap".
         room = max_usd - sum(entry_cost(c) for c in state['clips'].values()); kept = []
         for item in todo:
             if entry_cost(item[2]) > room: break
@@ -177,7 +181,7 @@ def _submit(state, todo, make, job_dir, gc, *, workers, max_usd, emit, cancel, p
             finally:
                 small.unlink(missing_ok=True)
             with lock:
-                state['clips'][key] = dict(entry, path=str(path), file=uploaded.name, uri=uploaded.uri)
+                state['clips'][key] = dict(entry, path=str(path), file=uploaded.name, uri=uploaded.uri, uploaded=now())
                 done = len(state['clips'])
                 if done % 10 == 0: save(job_dir, state)
             emit({'type': 'batch_upload', 'done': done, 'total': total, 'stage': state.get('stage', 1)})
@@ -192,20 +196,20 @@ def _submit(state, todo, make, job_dir, gc, *, workers, max_usd, emit, cancel, p
     with ThreadPoolExecutor(max_workers=workers) as pool:
         list(pool.map(prepare, todo))
     save(job_dir, state)
-    if cancel.is_set():
-        delete_uploads(state, gc); state['status'] = 'cancelled'; save(job_dir, state)
-        raise Cancelled()
+    if cancel.is_set(): _cancelled(state, job_dir, gc)
     if refused: raise refused[0]
     if not state['clips']:
         state.update(job=None, status='nothing'); save(job_dir, state); return state
     # Uploads expire after 48 h: wait for each to finish server-side processing; drop any that broke.
     for key, c in list(state['clips'].items()):
+        if cancel.is_set(): break   # Cancel must not wait for one check per upload (thousands on a big run).
         try:
             ended = gc.files.get(name=c['file']).state.name
             for _ in range(150):
                 if ended != 'PROCESSING': break
                 if cancel.wait(2): break
                 ended = gc.files.get(name=c['file']).state.name
+            if cancel.is_set(): break
         except Exception as exc:   # One unreadable upload must not sink the batch (or every resume of it).
             log.warning('%s: upload unreadable (%s); dropping it', Path(c['path']).name, exc)
             ended = 'UNREADABLE'
@@ -214,9 +218,7 @@ def _submit(state, todo, make, job_dir, gc, *, workers, max_usd, emit, cancel, p
             try: gc.files.delete(name=c['file'])
             except Exception: pass
             del state['clips'][key]
-    if cancel.is_set():
-        delete_uploads(state, gc); state['status'] = 'cancelled'; save(job_dir, state)
-        raise Cancelled()
+    if cancel.is_set(): _cancelled(state, job_dir, gc)
     lines = job_dir/'requests.jsonl'
     with lines.open('w', encoding='utf-8') as out:
         for key, c in state['clips'].items():
@@ -232,6 +234,25 @@ def _submit(state, todo, make, job_dir, gc, *, workers, max_usd, emit, cancel, p
     save(job_dir, state)
     emit({'type': 'batch_submitted', 'job': job.name, 'clips': len(state['clips']), 'estimate_usd': state['estimate_usd'],
           'failed': len(state['failed']), 'capped': capped, 'stage': state.get('stage', 1)})
+    return state
+
+
+def _cancelled(state, job_dir, gc):
+    """Stopped before the job was created: delete every upload and forget them, so a resume uploads afresh."""
+    delete_uploads(state, gc); state['clips'] = {}; state['status'] = 'cancelled'; save(job_dir, state)
+    raise Cancelled()
+
+
+def forget_expired(state, hours=EXPIRES_HOURS-2):
+    """Drop uploads (nearly) past Google's 48 h limit, so a late resume uploads them again instead of
+    finding every one gone. Uploads from before 1.1.6 carry no time: the state's creation time stands in."""
+    limit = datetime.datetime.now() - datetime.timedelta(hours=hours)
+    for key, c in list(state['clips'].items()):
+        try:
+            stamp = datetime.datetime.fromisoformat(c.get('uploaded') or state.get('created') or '')
+        except ValueError:
+            continue
+        if stamp < limit: del state['clips'][key]
     return state
 
 
