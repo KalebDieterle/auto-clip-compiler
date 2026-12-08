@@ -75,8 +75,23 @@ BILLING_MESSAGE = ('Google refused this because of your billing, not your clips.
                    'then resume. Uploads already made are kept.')
 
 
+NO_MONEY_MESSAGE = ('Your Google project is out of money (spend cap reached or prepaid credits used up). Add credits '
+                    'or raise the cap in AI Studio, then resume. Anything already uploaded or judged is kept.')
+
+
+def out_of_money(exc):
+    text = str(exc).lower()
+    return getattr(exc, 'code', None) == 402 or 'spending cap' in text or 'credits are depleted' in text
+
+
 def billing_problem(exc):
-    return getattr(exc, 'code', None) in (400, 403) and any(h in str(exc).lower() for h in BILLING_HINTS)
+    """A refusal that every clip would hit the same way until the owner fixes billing."""
+    return out_of_money(exc) or (getattr(exc, 'code', None) in (400, 403)
+                                 and any(h in str(exc).lower() for h in BILLING_HINTS))
+
+
+def billing_message(exc):
+    return NO_MONEY_MESSAGE if out_of_money(exc) else BILLING_MESSAGE
 
 
 def client(api_key):
@@ -133,6 +148,7 @@ def upload_and_ask(gc, model, path, small, stop, asks):
         try:
             uploaded = gc.files.upload(file=str(small)); break
         except Exception as exc:  # SSL resets, timeouts, 5xx during upload (httpx wraps some of them).
+            if out_of_money(exc): raise SpendLimit(str(exc)) from exc
             if attempt == 3 or isinstance(exc, errors.ClientError): raise
             log.warning('%s: upload error (%s); retrying', path.name, exc); time.sleep(10*(attempt+1))
     try:
@@ -159,7 +175,7 @@ def ask_one(gc, model, path, uploaded, stop, ask, errors):
             text = str(exc)
             if exc.code == 429 and ('per day' in text.lower() or 'PerDay' in text):
                 raise DailyLimit(text) from exc
-            if exc.code == 402 or 'spending cap' in text.lower() or 'credits are depleted' in text.lower():
+            if out_of_money(exc):
                 raise SpendLimit(text) from exc   # Retrying cannot help until the owner adds money.
             if exc.code not in (429, 500, 503, 504) or attempt == 6: raise
             wait = min(240, 15 * 2**attempt)

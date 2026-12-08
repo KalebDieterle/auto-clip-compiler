@@ -64,6 +64,18 @@ class BatchTests(unittest.TestCase):
         self.assertLessEqual(len(calls), 2)   # One per worker at most, no retries, no per-clip failures.
         self.assertEqual(batch.load(self.job_dir)['failed'], [])
 
+    def test_depleted_credits_stop_the_batch_without_retrying(self):
+        calls = []
+        def refuse(file, config=None):
+            calls.append(file)
+            raise GoogleError(402, '402 RESOURCE_EXHAUSTED. Your prepayment credits are depleted.')
+        self.gc.files.upload = refuse
+        with self.assertRaises(GoogleError) as caught:
+            self.submit()
+        self.assertLessEqual(len(calls), 2)
+        self.assertEqual(batch.load(self.job_dir)['failed'], [])
+        self.assertEqual(gemini.billing_message(caught.exception), gemini.NO_MONEY_MESSAGE)
+
     def test_billing_problem_only_matches_billing_refusals(self):
         self.assertTrue(job.blocked(GoogleError(403, 'Your billing account has an outstanding balance.')))
         self.assertFalse(gemini.billing_problem(GoogleError(503, 'The service is currently unavailable.')))
